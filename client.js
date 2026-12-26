@@ -327,6 +327,76 @@ window.__ModuleLoader__.load({
       let appliedNames = {}
       let appliedNamesKey = ''
       let appliedNameStamp = new WeakMap()
+      // 「取消固定」持久化：内置侧栏的 pin 状态只在内存里，这里把它和本插件的 hidden 配置对齐。
+      let pendingHidden = null
+      let hiddenRevision = 0
+      let savingHidden = false
+      let internalClick = false
+      let reconcileTimer = 0
+      let reconcileRunning = false
+      let reconcileAgain = false
+      const syncStrikes = new Map()
+
+      function nextFrame() {
+        return new Promise((resolve) => {
+          try { requestAnimationFrame(() => resolve()) } catch (_error) { setTimeout(resolve, 30) }
+        })
+      }
+
+      function sleep(ms) {
+        return new Promise((resolve) => setTimeout(resolve, ms))
+      }
+
+      function effectiveHidden(cfg) {
+        if (pendingHidden) return Array.from(pendingHidden)
+        return cfg.hidden
+      }
+
+      function currentHidden() {
+        return new Set(pendingHidden || readConfig().hidden)
+      }
+
+      function findEntryByLabel(rawLabel) {
+        const label = String(rawLabel == null ? '' : rawLabel).trim()
+        if (!label) return null
+        let list = entriesCache
+        if (!list || !list.length) list = listEntries()
+        let fallback = null
+        for (const entry of list) {
+          if (entry.label === label) return entry
+          if (!fallback && entry.original === label) fallback = entry
+        }
+        return fallback
+      }
+
+      function findNavRow(nav, entry) {
+        if (!nav) return null
+        const labels = new Set([entry.label, entry.original].filter(Boolean))
+        const rows = nav.querySelectorAll('button[class*="panelRow"]')
+        for (const row of rows) {
+          if (row.getAttribute('aria-haspopup') === 'menu') continue
+          if (labels.has(row.getAttribute('aria-label'))) return row
+        }
+        return null
+      }
+
+      function findPinButton(entry) {
+        const labels = new Set([entry.label, entry.original].filter(Boolean))
+        const buttons = document.querySelectorAll('button[class*="pinButton"]')
+        for (const button of buttons) {
+          const holder = button.closest('[class*="sidebarEntry"]')
+          const title = holder ? holder.querySelector('[class*="entryTitle"]') : null
+          const text = title && title.textContent ? title.textContent.trim() : ''
+          if (labels.has(text)) return button
+        }
+        return null
+      }
+
+      function strike(key) {
+        const next = (syncStrikes.get(key) || 0) + 1
+        syncStrikes.set(key, next)
+        return next
+      }
 
       function activeLocale() {
         try {
@@ -466,14 +536,201 @@ window.__ModuleLoader__.load({
         let css = PANEL_CSS
         try {
           const cfg = readConfig()
+          cfg.hidden = effectiveHidden(cfg)
           entriesCache = listEntries()
           css += '\n' + buildSidebarCss(cfg, entriesCache)
         } catch (_error) { /* keep panel css */ }
         if (styleEl.textContent !== css) styleEl.textContent = css
       }
 
+      /* ---------- 「取消固定」跨重启保持 ----------
+       * 内置侧栏（dsh-client-ui-sidebar）的 unpinned 只存在内存里，重启即清空。
+       * 本插件持久化的 hidden 才是真实来源：
+       *   1. 用户点内置的「从左侧栏取消固定」或「更多」里的固定按钮时，把结果写回 hidden；
+       *   2. 启动或 hidden 变化后，把内置状态对齐过来（缺的补点取消固定 / 重新固定）；
+       *   3. 本插件面板的开关直接走同一份 hidden，并立即触发对齐。 */
+
+      function queueHidden(nextSet) {
+        const target = Array.from(new Set(nextSet)).sort()
+        pendingHidden = new Set(target)
+        hiddenRevision++
+        syncStrikes.clear()
+        refresh()
+        if (!savingHidden) void flushHidden()
+      }
+
+      async function flushHidden() {
+        if (savingHidden || disposed) return
+        savingHidden = true
+        try {
+          while (pendingHidden && !disposed) {
+            const revision = hiddenRevision
+            const target = JSON.stringify(Array.from(pendingHidden).sort())
+            let ok = false
+            try {
+              ok = typeof ctrl.mutate === 'function'
+                ? await ctrl.mutate([{ op: 'set', path: ['hidden'], value: target }])
+                : await ctrl.set('hidden', target)
+            } catch (_error) { ok = false }
+            if (!ok) {
+              if (revision === hiddenRevision) pendingHidden = null
+              break
+            }
+            if (revision === hiddenRevision) {
+              pendingHidden = null
+              break
+            }
+          }
+        } finally {
+          savingHidden = false
+          refresh()
+          if (pendingHidden && !disposed) void flushHidden()
+        }
+      }
+
+      function setEntryHidden(id, hidden) {
+        if (!id) return
+        const next = currentHidden()
+        if (hidden) {
+          if (next.has(id)) return
+          next.add(id)
+        } else {
+          if (!next.has(id)) return
+          next.delete(id)
+        }
+        queueHidden(next)
+      }
+
+      function setEntryVisible(id, visible) {
+        setEntryHidden(id, !visible)
+      }
+
+      function onDocumentClick(event) {
+        if (disposed || internalClick) return
+        const target = event && event.target
+        if (!target || typeof target.closest !== 'function') return
+        const unpin = target.closest('button[class*="panelUnpin"]')
+        if (unpin) {
+          const holder = unpin.closest('[class*="panelEntry"]') || unpin.parentElement
+          const row = holder ? holder.querySelector('button[class*="panelRow"]') : null
+          const entry = findEntryByLabel(row ? row.getAttribute('aria-label') : '')
+          if (entry) setEntryHidden(entry.id, true)
+          return
+        }
+        const pin = target.closest('button[class*="pinButton"]')
+        if (pin) {
+          const holder = pin.closest('[class*="sidebarEntry"]') || (pin.parentElement && pin.parentElement.parentElement)
+          const title = holder ? holder.querySelector('[class*="entryTitle"]') : null
+          const entry = findEntryByLabel(title && title.textContent ? title.textContent : '')
+          if (entry) setEntryHidden(entry.id, false)
+        }
+      }
+
+      function scheduleReconcile(delay) {
+        if (disposed) return
+        if (reconcileRunning) { reconcileAgain = true; return }
+        if (reconcileTimer) clearTimeout(reconcileTimer)
+        reconcileTimer = setTimeout(() => {
+          reconcileTimer = 0
+          void reconcileBuiltin()
+        }, typeof delay === 'number' ? delay : 140)
+      }
+
+      async function reconcileBuiltin() {
+        if (disposed || reconcileRunning) return
+        let snapshot = {}
+        try { snapshot = ctrl.getSnapshot() || {} } catch (_error) { snapshot = {} }
+        if (snapshot.status !== 'ready') {
+          scheduleReconcile(300)
+          return
+        }
+        const nav = document.querySelector('nav[class*="panelList"]')
+        const entries = listEntries()
+        if (!nav || !entries.length) {
+          scheduleReconcile(350)
+          return
+        }
+        reconcileRunning = true
+        const prevFocus = document.activeElement
+        let changed = false
+        try {
+          const hidden = currentHidden()
+          // ① 配置里隐藏、但内置侧栏仍处于固定显示：替用户点一下内置的「从左侧栏取消固定」
+          for (const entry of entries) {
+            if (disposed || !hidden.has(entry.id)) continue
+            const row = findNavRow(nav, entry)
+            if (!row) continue
+            const holder = row.closest('[class*="panelEntry"]') || row.parentElement
+            const unpinButton = holder ? holder.querySelector('button[class*="panelUnpin"]') : null
+            if (!unpinButton) continue
+            if (strike('hide:' + entry.id) > 3) continue
+            internalClick = true
+            try { unpinButton.click() } finally { internalClick = false }
+            changed = true
+            await nextFrame()
+          }
+          // ② 配置里显示、但内置侧栏还没固定：打开「更多」，点内置的固定按钮
+          const revisited = currentHidden()
+          const missing = entries.filter((entry) => !revisited.has(entry.id) && !findNavRow(nav, entry))
+          const trigger = nav.querySelector('button[aria-haspopup="menu"]')
+          if (trigger && missing.length) {
+            for (const entry of missing) {
+              if (disposed || currentHidden().has(entry.id)) break
+              if (findNavRow(nav, entry)) continue
+              if (strike('pin:' + entry.id) > 3) continue
+              internalClick = true
+              try { trigger.click() } finally { internalClick = false }
+              let pinButton = null
+              const deadline = Date.now() + 900
+              while (Date.now() < deadline && !disposed) {
+                await sleep(40)
+                pinButton = findPinButton(entry)
+                if (pinButton) break
+              }
+              if (pinButton) {
+                internalClick = true
+                try { pinButton.click() } finally { internalClick = false }
+                changed = true
+                await nextFrame()
+                await sleep(40)
+              } else {
+                // 没找到就收起菜单，稍后再试；避免菜单一直开着
+                internalClick = true
+                try { trigger.click() } finally { internalClick = false }
+                break
+              }
+            }
+          }
+          if (changed && !disposed) {
+            await sleep(90)
+            scheduleReconcile(180)
+          }
+        } catch (_error) {
+          scheduleReconcile(450)
+        } finally {
+          reconcileRunning = false
+          const restore = () => {
+            if (disposed || !prevFocus || prevFocus === document.body || prevFocus.isConnected === false) return
+            if (document.activeElement === prevFocus) return
+            const active = document.activeElement
+            const inMenu = active && typeof active.closest === 'function' && active.closest('[role="menu"], [data-radix-popper-content-wrapper]')
+            const inNav = active && nav && typeof nav.contains === 'function' && nav.contains(active)
+            if (active === document.body || inMenu || inNav) {
+              try { prevFocus.focus({ preventScroll: true }) } catch (_error) { /* ignore */ }
+            }
+          }
+          setTimeout(restore, 0)
+          if (reconcileAgain) {
+            reconcileAgain = false
+            scheduleReconcile(180)
+          }
+        }
+      }
+
       function computeState() {
-        return Object.assign(readConfig(), {
+        const cfg = readConfig()
+        cfg.hidden = effectiveHidden(cfg)
+        return Object.assign(cfg, {
           entries: entriesCache.slice ? entriesCache.slice() : listEntries(),
           lang: activeLocale(),
         })
@@ -496,6 +753,7 @@ window.__ModuleLoader__.load({
         for (const listener of Array.from(listeners)) {
           try { listener() } catch (_error) { /* ignore subscriber errors */ }
         }
+        scheduleReconcile(140)
       }
 
       function UiTunePanel() {
@@ -549,8 +807,7 @@ window.__ModuleLoader__.load({
 
         const toggleEntry = (id, visible) => {
           if (locked) return
-          const next = visible ? snap.hidden.filter((item) => item !== id) : Array.from(new Set([...snap.hidden, id]))
-          run([{ op: 'set', path: ['hidden'], value: JSON.stringify(next) }])
+          setEntryVisible(id, visible)
         }
 
         const renameEntry = (id, rawName) => {
@@ -637,12 +894,29 @@ window.__ModuleLoader__.load({
       ctx.effect(() => {
         if (!styleEl.isConnected && document.head) document.head.appendChild(styleEl)
         const disposers = []
-        try { disposers.push(ctrl.subscribe(refresh)) } catch (_error) { /* ignore */ }
+        const startupTimers = []
+        const onResize = () => scheduleReconcile(260)
+        try {
+          disposers.push(ctrl.subscribe(() => {
+            syncStrikes.clear()
+            refresh()
+          }))
+        } catch (_error) { /* ignore */ }
         try { disposers.push(ctx.slots.subscribe('sidebar.panellist', refresh)) } catch (_error) { /* ignore */ }
         try { disposers.push(ctx.locale.subscribe(refresh)) } catch (_error) { /* ignore */ }
+        try { document.addEventListener('click', onDocumentClick, true) } catch (_error) { /* ignore */ }
+        try { window.addEventListener('resize', onResize) } catch (_error) { /* ignore */ }
         refresh()
+        scheduleReconcile(180)
+        startupTimers.push(setTimeout(() => scheduleReconcile(160), 1200))
+        startupTimers.push(setTimeout(() => scheduleReconcile(160), 3200))
         return () => {
           disposed = true
+          if (reconcileTimer) clearTimeout(reconcileTimer)
+          reconcileTimer = 0
+          for (const timer of startupTimers) clearTimeout(timer)
+          try { document.removeEventListener('click', onDocumentClick, true) } catch (_error) { /* ignore */ }
+          try { window.removeEventListener('resize', onResize) } catch (_error) { /* ignore */ }
           for (const dispose of disposers) {
             try { if (typeof dispose === 'function') dispose() } catch (_error) { /* ignore */ }
           }
