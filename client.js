@@ -5,6 +5,7 @@
  *   - 左侧栏标题字号 / 左侧栏入口字号（步进器，实时预览）
  *   - 标准 / 简洁 快捷样式
  *   - 左侧栏每个面板入口的显示开关
+ *   - 左侧栏第一行的「新建会话」入口（顶部按钮的下放版）
  *   - 恢复默认
  *
  * 所有数值都保存在 Host 的 volatile 配置里（DSH 自己的设置文档），
@@ -28,6 +29,7 @@ window.__ModuleLoader__.load({
     /* ---------- 常量（与 Host 半边 index.js 保持一致） ---------- */
 
     const NS = 'dsh-ui-tune'
+    const NEW_SESSION_ID = 'dsh-ui-tune-new-session'
     const MIN_SIZE = 10
     const MAX_SIZE = 20
     const MAX_NAME_LEN = 16
@@ -180,6 +182,76 @@ window.__ModuleLoader__.load({
       return typeof value === 'string' && value.trim() ? value : id
     }
 
+    function getService(ctx, name) {
+      try {
+        const svc = typeof ctx.get === 'function' ? ctx.get(name) : undefined
+        if (svc) return svc
+      } catch (_error) { /* fall through */ }
+      try { return ctx[name] || null } catch (_error) { return null }
+    }
+
+    /** 「新建会话」入口图标：圆角方框加号，和内置侧栏同一描边风格。 */
+    function NewSessionIcon({ size = 20 }) {
+      return h('svg', {
+        width: size, height: size, viewBox: '0 0 24 24', fill: 'none',
+        stroke: 'currentColor', strokeWidth: 1.75,
+        strokeLinecap: 'round', strokeLinejoin: 'round',
+        'aria-hidden': true, focusable: false,
+      },
+        h('rect', { key: 'frame', x: 3, y: 3, width: 18, height: 18, rx: 4.5 }),
+        h('path', { key: 'v', d: 'M12 8v8' }),
+        h('path', { key: 'h2', d: 'M8 12h8' }),
+      )
+    }
+
+    /**
+     * 「新建会话」入口挂到 main 槽的过渡页：点侧栏那一行 → layout 把主面板切到
+     * 这个 key → 本组件挂载后立刻调用 DSH 自己的 uiWorkspace.startSession()（和
+     * 顶部新会话按钮 / 快捷键同一个能力）。新会话建好后主面板自己回到会话视图，
+     * 本组件随之卸载；失败时兜底回到会话视图，不留白屏。
+     */
+    function createNewSessionLaunch(ctx) {
+      return function NewSessionLaunch() {
+        let zhActive = true
+        try {
+          const active = String(ctx?.locale?.getSnapshot?.()?.active || 'zh')
+          zhActive = active.toLowerCase().startsWith('zh')
+        } catch (_error) { zhActive = true }
+        const started = React.useRef(false)
+        React.useEffect(() => {
+          if (started.current) return
+          started.current = true
+          const workspace = getService(ctx, 'uiWorkspace')
+          const layout = getService(ctx, 'layout')
+          const backToConversation = () => {
+            try { layout?.selectPanel?.(null) } catch (_error) { /* ignore */ }
+          }
+          try {
+            if (!workspace || typeof workspace.startSession !== 'function') {
+              backToConversation()
+              return
+            }
+            workspace.startSession()
+          } catch (error) {
+            console.warn('[dsh-ui-tune] new session failed:', error)
+            backToConversation()
+            return
+          }
+          // startSession 内部会吞掉创建失败（没有工作区 / 服务端报错），这里兜底：
+          // 几秒后还停在这个过渡面板上，就退回会话视图，别留一张空白页。
+          const timer = setTimeout(() => {
+            try {
+              const info = layout?.panelInfo?.getSnapshot?.()
+              if (info && info.activePanelId === NEW_SESSION_ID) layout.selectPanel(null)
+            } catch (_error) { /* ignore */ }
+          }, 4000)
+          return () => clearTimeout(timer)
+        }, [])
+        return h('div', { className: 'dshUiTune-launch', role: 'status', 'aria-live': 'polite' },
+          zhActive ? '正在新建会话…' : 'Starting a new session…')
+      }
+    }
+
     /* ---------- 静态面板样式（只引用 DSH 语义变量，跟随明暗主题） ---------- */
 
     const PANEL_CSS = `
@@ -218,6 +290,7 @@ window.__ModuleLoader__.load({
 .dshUiTune-renameBtn{height:28px;padding:0 10px;box-sizing:border-box;border:.5px solid transparent;border-radius:var(--dsw-radius-md);background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;line-height:18px;white-space:nowrap;cursor:pointer;}
 .dshUiTune-renameBtn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary);}
 .dshUiTune-renameBtn:disabled{opacity:.5;cursor:default;}
+.dshUiTune-launch{display:flex;align-items:center;justify-content:center;height:100%;min-height:0;padding:40px 24px;box-sizing:border-box;font:inherit;font-size:13px;line-height:20px;color:var(--dsw-alias-label-tertiary);}
 @media (max-width:560px){
   .dshUiTune-row{flex-wrap:wrap;}
   .dshUiTune-rowText{flex-basis:100%;padding-right:0;}
@@ -931,6 +1004,22 @@ window.__ModuleLoader__.load({
         id: 'ui-tune',
         order: 12,
       }, UiTunePanel))
+
+      /* ---------- 左侧栏第一行：「新建会话」入口（顶部按钮的下放版） ---------- */
+
+      ctx.slots.inject('main', () =>
+        ctx.slots.register({ name: 'main', key: NEW_SESSION_ID }, createNewSessionLaunch(ctx)))
+
+      ctx.slots.inject('sidebar.panellist', () =>
+        ctx.slots.register(
+          {
+            name: 'sidebar.panellist',
+            id: NEW_SESSION_ID,
+            order: -10, // 比内置的 plugins / schedules 都靠前 → 面板列表第一行
+            label: () => (activeLocale() === 'zh' ? '新建会话' : 'New session'),
+          },
+          NewSessionIcon,
+        ))
     }
 
     return { inject: ['slots', 'locale', 'configForms'], apply }
